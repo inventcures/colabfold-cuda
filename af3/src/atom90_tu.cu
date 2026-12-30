@@ -47,9 +47,28 @@ static void launchByteQkv(K k, unsigned blocks, size_t smem, bool pdl, const P& 
 }
 #endif
 
+static inline int currentDevId() {
+  int dev = 0;
+  CK(cudaGetDevice(&dev));
+  return dev;
+}
+
+static inline int currentDevSms() {
+  static LF_TLS int cachedDev = -1;
+  static LF_TLS int cachedSms = 0;
+  const int dev = currentDevId();
+  if (dev != cachedDev) {
+    int s = 0;
+    CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev));
+    cachedDev = dev;
+    cachedSms = s;
+  }
+  return cachedSms;
+}
+
 void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fresh, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
-  static bool attr = false;
+  static LF_TLS bool attr = false;
   if (!attr) {
     CK(cudaFuncSetAttribute(atomQkv90LnK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
     CK(cudaFuncSetAttribute(atomQkv90LnK<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
@@ -65,7 +84,7 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
 #else
   const bool haccEnvTop = haccAllowed();
 #endif
-  static const int smsQ = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
+  const int smsQ = currentDevSms();
 #ifndef LF_ATOM_QKV2_WAVE
 #define LF_ATOM_QKV2_WAVE 1
 #endif
@@ -208,7 +227,7 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
   gStream = stream; gPdl = usePdl;
   constexpr int SM0_0 = SX_B + 4 * STG_B + 256, SM0_1 = SM0_0 + SX_B;
   constexpr int SM1_0 = SX_B + 3 * (STG_B + 16384) + 256, SM1_1 = SM1_0 + SX_B;
-  static bool attr = false;
+  static LF_TLS bool attr = false;
   if (!attr) {
     CK(cudaFuncSetAttribute((atomFfn90LnK<false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_0));
     CK(cudaFuncSetAttribute((atomFfn90LnK<false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
@@ -539,11 +558,15 @@ void tu_launchAtomAtt2HDense(const half* qg, const float* qBias, const half* kvA
   p.scale = scale; p.outScale = outScale;
   const int hp = heads >> 1;
   if (hacc) {
-    static thread_local bool carved = false;
-    if (!carved) {
-      cudaFuncSetAttribute(atomAtt2HDenseRsHaccK<0>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-      cudaFuncSetAttribute(atomAtt2HDenseRsHaccK<1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-      carved = true;
+    static LF_TLS int carvedDev = -1;
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    if (carvedDev != dev) {
+      if (cudaFuncSetAttribute(atomAtt2HDenseRsHaccK<0>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared) != cudaSuccess)
+        (void)cudaGetLastError();
+      if (cudaFuncSetAttribute(atomAtt2HDenseRsHaccK<1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared) != cudaSuccess)
+        (void)cudaGetLastError();
+      carvedDev = dev;
     }
     if (ord == 0) {
       const dim3 grid((unsigned)hp, (unsigned)ns, (unsigned)subsets);
